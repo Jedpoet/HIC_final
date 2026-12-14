@@ -1,0 +1,14 @@
+[project]
+name = "gaze-pdf-reader"
+version = "0.1.0"
+description = "Gaze-tracked PDF reader powered by Python, MediaPipe, and PDF.js"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "mediapipe>=0.10.14",
+    "opencv-python>=4.10.0",
+    "numpy>=1.26.0",
+    "websockets>=13.0",
+    "python-multipart>=0.0.12",
+]

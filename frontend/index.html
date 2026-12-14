@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GazeRead — MediaPipe 眼球追蹤 PDF 閱讀器</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- Top Toolbar -->
+  <header class="toolbar">
+    <div class="toolbar-group brand-group">
+      <div class="brand">
+        <span class="brand-icon">◉</span>
+        <span class="brand-name">GazeRead</span>
+      </div>
+
+      <label class="btn btn-primary" for="pdf-file-input" title="選擇本地 PDF 檔案">
+        <span>開啟 PDF</span>
+        <input id="pdf-file-input" type="file" accept="application/pdf" hidden />
+      </label>
+      <button id="btn-sample-pdf" class="btn btn-ghost" title="載入內建範例 PDF">範例文件</button>
+    </div>
+
+    <div class="toolbar-group nav-group">
+      <button id="btn-prev-page" class="btn btn-icon" title="上一頁" disabled>◀</button>
+      <div class="page-indicator">
+        <input id="page-num-input" type="number" min="1" value="1" disabled />
+        <span>/</span>
+        <span id="page-count">0</span>
+      </div>
+      <button id="btn-next-page" class="btn btn-icon" title="下一頁" disabled>▶</button>
+
+      <div class="divider"></div>
+
+      <button id="btn-zoom-out" class="btn btn-icon" title="縮小" disabled>−</button>
+      <span id="zoom-level" class="zoom-label">100%</span>
+      <button id="btn-zoom-in" class="btn btn-icon" title="放大" disabled>+</button>
+      <button id="btn-fit-width" class="btn btn-ghost btn-sm" title="符合寬度" disabled>適應寬度</button>
+    </div>
+
+    <div class="toolbar-group gaze-group">
+      <button id="btn-calibrate" class="btn btn-accent" title="執行 9 點視線校準">
+        ◎ 9點校準
+      </button>
+
+      <button id="toggle-cursor" class="btn btn-toggle active" title="顯示即時視線游標">視線點</button>
+      <button id="toggle-heatmap" class="btn btn-toggle active" title="顯示閱讀視線熱區圖">熱區圖</button>
+      <button id="toggle-highlight" class="btn btn-toggle active" title="高亮目前注視的文字行">文字高亮</button>
+      <button id="toggle-autoscroll" class="btn btn-toggle" title="注視畫面邊緣時自動捲動">自動捲動</button>
+      <button id="toggle-camera" class="btn btn-toggle active" title="顯示攝影機與虹膜追蹤預覽">鏡頭預覽</button>
+      <button id="toggle-settings" class="btn btn-icon" title="設定與數據匯出">⚙</button>
+    </div>
+
+    <div class="toolbar-group status-group">
+      <div id="status-badge" class="status-badge disconnected" title="追蹤狀態">
+        <span class="status-dot"></span>
+        <span id="status-text">連線中...</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <div class="workspace">
+    <!-- PDF Viewer Scroll Container -->
+    <main id="viewer-container" class="viewer-container">
+      <div id="empty-state" class="empty-state">
+        <div class="empty-card">
+          <div class="empty-icon">👁️📄</div>
+          <h1>MediaPipe 眼球追蹤 PDF 閱讀器</h1>
+          <p>
+            拖放任何 PDF 檔案到此視窗，或點擊下方按鈕開始閱讀。<br />
+            建議先點擊右上角 <strong>「◎ 9點校準」</strong> 以獲得最佳視線定位準確度。
+          </p>
+          <div class="empty-actions">
+            <label class="btn btn-primary btn-lg" for="pdf-file-input">選擇本地 PDF</label>
+            <button id="btn-empty-sample" class="btn btn-secondary btn-lg">載入範例 PDF 測試</button>
+          </div>
+          <div class="feature-chips">
+            <span>MediaPipe 478 臉部與虹膜特徵點</span>
+            <span>9 點多項式回歸校準</span>
+            <span>One-Euro 自適應平滑濾波</span>
+            <span>PDF.js 文字層注視高亮 &amp; 熱區圖</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="pdf-pages" class="pdf-pages"></div>
+    </main>
+
+    <!-- Collapsible Settings & Analytics Sidebar -->
+    <aside id="settings-panel" class="settings-panel hidden">
+      <div class="panel-header">
+        <h2>追蹤設定與閱讀統計</h2>
+        <button id="btn-close-settings" class="btn btn-icon btn-sm">✕</button>
+      </div>
+
+      <section class="panel-section">
+        <h3>即時閱讀狀態</h3>
+        <div class="stat-grid">
+          <div class="stat-card">
+            <span class="stat-label">追蹤 FPS</span>
+            <span id="stat-fps" class="stat-value">0</span>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">記錄樣本數</span>
+            <span id="stat-samples" class="stat-value">0</span>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">校準狀態</span>
+            <span id="stat-cal" class="stat-value">未校準</span>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">目前頁面</span>
+            <span id="stat-page" class="stat-value">-</span>
+          </div>
+        </div>
+        <div class="gazed-text-box">
+          <div class="gazed-text-label">目前注視文字：</div>
+          <div id="gazed-text-preview" class="gazed-text-content">（尚無注視文字）</div>
+        </div>
+      </section>
+
+      <section class="panel-section">
+        <h3>濾波與追蹤控制</h3>
+        <label class="slider-row">
+          <span>平滑度 (Min Cutoff): <strong id="val-cutoff">0.9</strong></span>
+          <input id="slider-cutoff" type="range" min="0.1" max="3.0" step="0.1" value="0.9" />
+        </label>
+        <label class="slider-row">
+          <span>反應靈敏度 (Beta): <strong id="val-beta">0.08</strong></span>
+          <input id="slider-beta" type="range" min="0.0" max="0.5" step="0.01" value="0.08" />
+        </label>
+        <label class="checkbox-row">
+          <input id="chk-trail" type="checkbox" checked />
+          <span>顯示視線移動軌跡</span>
+        </label>
+        <label class="checkbox-row">
+          <input id="chk-mouse-sim" type="checkbox" />
+          <span>滑鼠模擬模式（無攝影機時測試用）</span>
+        </label>
+
+        <div class="camera-controls">
+          <label for="camera-index-input">鏡頭編號：</label>
+          <input id="camera-index-input" type="number" min="0" max="5" value="0" />
+          <button id="btn-restart-cam" class="btn btn-secondary btn-sm">重啟鏡頭</button>
+        </div>
+      </section>
+
+      <section class="panel-section">
+        <h3>資料管理與匯出</h3>
+        <div class="panel-actions">
+          <button id="btn-clear-heatmap" class="btn btn-secondary">清除熱區圖與紀錄</button>
+          <button id="btn-reset-cal" class="btn btn-secondary">重置校準資料</button>
+          <button id="btn-export-json" class="btn btn-primary">匯出視線資料 (JSON)</button>
+          <button id="btn-export-csv" class="btn btn-primary">匯出視線資料 (CSV)</button>
+        </div>
+      </section>
+    </aside>
+  </div>
+
+  <!-- Drag & Drop Overlay -->
+  <div id="drop-overlay" class="drop-overlay hidden">
+    <div class="drop-message">放開滑鼠以開啟 PDF 檔案</div>
+  </div>
+
+  <!-- Floating Webcam PiP Preview -->
+  <div id="camera-pip" class="camera-pip">
+    <div class="pip-header" id="pip-drag-handle">
+      <span>MediaPipe 虹膜追蹤預覽</span>
+      <button id="btn-hide-pip" class="pip-close" title="隱藏預覽">✕</button>
+    </div>
+    <div class="pip-body">
+      <img id="camera-stream-img" src="/api/camera/preview" alt="Webcam Preview" />
+      <div id="camera-error-banner" class="camera-error-banner hidden"></div>
+    </div>
+  </div>
+
+  <!-- Fullscreen Gaze Trail Canvas & Gaze Cursor -->
+  <canvas id="gaze-trail-canvas" class="gaze-trail-canvas"></canvas>
+  <div id="gaze-cursor" class="gaze-cursor hidden">
+    <div class="gaze-cursor-ring"></div>
+    <div class="gaze-cursor-dot"></div>
+  </div>
+
+  <!-- 9-Point Calibration Modal -->
+  <div id="calibration-modal" class="calibration-modal hidden">
+    <div class="cal-instructions">
+      <h2 id="cal-title">9 點視線校準 (1 / 9)</h2>
+      <p id="cal-desc">請保持頭部自然放鬆，眼睛直視發光的目標圓點，然後點擊該圓點（或按空白鍵）。</p>
+      <div class="cal-actions">
+        <button id="btn-cal-cancel" class="btn btn-ghost">取消校準</button>
+      </div>
+    </div>
+    <button id="cal-target" class="cal-target" aria-label="校準目標點">
+      <svg class="cal-ring" viewBox="0 0 64 64">
+        <circle class="cal-ring-bg" cx="32" cy="32" r="28" />
+        <circle id="cal-ring-progress" class="cal-ring-progress" cx="32" cy="32" r="28" />
+      </svg>
+      <span class="cal-target-center"></span>
+    </button>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

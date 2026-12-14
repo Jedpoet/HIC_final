@@ -1,0 +1,463 @@
+"""MediaPipe FaceLandmarker + OpenCV real-time eye/gaze tracker."""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+import cv2
+import mediapipe as mp
+import numpy as np
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision as mp_vision
+
+from .calibration import GazeCalibrator
+from .filters import GazeSmoother2D
+
+MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+    "face_landmarker/float16/1/face_landmarker.task"
+)
+
+# MediaPipe 478-landmark indices for eyes & irises
+LEFT_EYE_CONTOUR = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246]
+RIGHT_EYE_CONTOUR = [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398]
+LEFT_IRIS_INDICES = [468, 469, 470, 471, 472]
+RIGHT_IRIS_INDICES = [473, 474, 475, 476, 477]
+
+
+@dataclass
+class GazeState:
+    x: float = 0.5
+    y: float = 0.5
+    raw_x: float = 0.5
+    raw_y: float = 0.5
+    face_detected: bool = False
+    blinking: bool = False
+    calibrated: bool = False
+    calibration_rmse: Optional[float] = None
+    ear: float = 0.3
+    fps: float = 0.0
+    camera_running: bool = False
+    camera_error: Optional[str] = None
+    timestamp: float = field(default_factory=time.time)
+    features: Optional[list[float]] = None
+
+    def to_ws_dict(self) -> dict[str, Any]:
+        return {
+            "x": round(self.x, 4),
+            "y": round(self.y, 4),
+            "raw_x": round(self.raw_x, 4),
+            "raw_y": round(self.raw_y, 4),
+            "face_detected": self.face_detected,
+            "blinking": self.blinking,
+            "calibrated": self.calibrated,
+            "calibration_rmse": self.calibration_rmse,
+            "ear": round(self.ear, 3),
+            "fps": round(self.fps, 1),
+            "camera_running": self.camera_running,
+            "camera_error": self.camera_error,
+            "timestamp": self.timestamp,
+        }
+
+
+def ensure_model_file(model_path: Path) -> Path:
+    if not model_path.exists() or model_path.stat().st_size < 100_000:
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        urllib.request.urlretrieve(MODEL_URL, model_path)
+    return model_path
+
+
+class GazeTracker:
+    """Background webcam + MediaPipe FaceLandmarker gaze estimation engine."""
+
+    def __init__(
+        self,
+        model_path: Path,
+        calibration_path: Path,
+        camera_index: int = 0,
+    ) -> None:
+        self.model_path = model_path
+        self.camera_index = camera_index
+        self.calibrator = GazeCalibrator(calibration_path)
+        self.smoother = GazeSmoother2D(min_cutoff=0.9, beta=0.08)
+
+        self._lock = threading.Lock()
+        self._state = GazeState(
+            calibrated=self.calibrator.is_calibrated,
+            calibration_rmse=self.calibrator.rmse,
+        )
+        self._latest_jpeg: Optional[bytes] = None
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._last_valid_gaze: tuple[float, float] = (0.5, 0.5)
+
+    def start(self, camera_index: Optional[int] = None) -> None:
+        if camera_index is not None:
+            self.camera_index = camera_index
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_loop, name="GazeTrackerThread", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+        self._thread = None
+        with self._lock:
+            self._state.camera_running = False
+            self._state.face_detected = False
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def get_state(self) -> GazeState:
+        with self._lock:
+            return GazeState(
+                x=self._state.x,
+                y=self._state.y,
+                raw_x=self._state.raw_x,
+                raw_y=self._state.raw_y,
+                face_detected=self._state.face_detected,
+                blinking=self._state.blinking,
+                calibrated=self.calibrator.is_calibrated,
+                calibration_rmse=self.calibrator.rmse,
+                ear=self._state.ear,
+                fps=self._state.fps,
+                camera_running=self._state.camera_running,
+                camera_error=self._state.camera_error,
+                timestamp=self._state.timestamp,
+                features=list(self._state.features) if self._state.features else None,
+            )
+
+    def get_latest_jpeg(self) -> Optional[bytes]:
+        with self._lock:
+            return self._latest_jpeg
+
+    def set_smoothing(self, min_cutoff: float, beta: float) -> None:
+        with self._lock:
+            self.smoother.set_params(min_cutoff, beta)
+
+    def collect_calibration_sample(self, target_x: float, target_y: float) -> dict[str, Any]:
+        """Record current gaze features for a calibration target point."""
+        state = self.get_state()
+        if not state.face_detected or state.features is None:
+            return {"ok": False, "error": "未偵測到人臉或眼睛，請面向鏡頭並保持光線充足。"}
+        if state.blinking:
+            return {"ok": False, "error": "偵測到眨眼，略過此幀。"}
+        count = self.calibrator.add_sample(state.features, target_x, target_y)
+        return {"ok": True, "sample_count": count}
+
+    def fit_calibration(self) -> dict[str, Any]:
+        result = self.calibrator.fit()
+        with self._lock:
+            self._state.calibrated = True
+            self._state.calibration_rmse = self.calibrator.rmse
+            self.smoother.reset()
+        return result
+
+    def reset_calibration(self) -> None:
+        self.calibrator.reset()
+        with self._lock:
+            self._state.calibrated = False
+            self._state.calibration_rmse = None
+            self.smoother.reset()
+
+    def _create_landmarker(self) -> mp_vision.FaceLandmarker:
+        model_file = ensure_model_file(self.model_path)
+        base_options = mp_python.BaseOptions(model_asset_path=str(model_file))
+        options = mp_vision.FaceLandmarkerOptions(
+            base_options=base_options,
+            running_mode=mp_vision.RunningMode.VIDEO,
+            num_faces=1,
+            min_face_detection_confidence=0.5,
+            min_face_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+            output_face_blendshapes=True,
+            output_facial_transformation_matrixes=True,
+        )
+        return mp_vision.FaceLandmarker.create_from_options(options)
+
+    def _open_camera(self) -> Optional[cv2.VideoCapture]:
+        # On Windows, DirectShow (CAP_DSHOW) opens webcams much faster and more reliably.
+        cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            cap.release()
+            cap = cv2.VideoCapture(self.camera_index)
+        if not cap.isOpened():
+            cap.release()
+            return None
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        cap.set(cv2.CAP_PROP_FPS, 30)
+        return cap
+
+    @staticmethod
+    def _eye_features(
+        landmarks: Any,
+        c1_idx: int,
+        c2_idx: int,
+        top_idx: int,
+        bot_idx: int,
+        iris_indices: list[int],
+    ) -> tuple[float, float, float]:
+        c1 = landmarks[c1_idx]
+        c2 = landmarks[c2_idx]
+        top = landmarks[top_idx]
+        bot = landmarks[bot_idx]
+
+        iris_x = float(np.mean([landmarks[i].x for i in iris_indices]))
+        iris_y = float(np.mean([landmarks[i].y for i in iris_indices]))
+
+        x_min = min(c1.x, c2.x)
+        x_max = max(c1.x, c2.x)
+        eye_w = max(x_max - x_min, 1e-6)
+        eye_h = abs(bot.y - top.y)
+        ear = eye_h / eye_w
+
+        # Horizontal ratio in [0, 1] across eye corners
+        ratio_x = (iris_x - x_min) / eye_w
+        # Vertical ratio anchored to eye corner midline (stable against eyelid movement)
+        mid_y = 0.5 * (c1.y + c2.y)
+        ratio_y = 0.5 + (iris_y - mid_y) / (eye_w * 0.45)
+
+        return ratio_x, ratio_y, ear
+
+    @staticmethod
+    def _extract_head_pose(
+        result: Any, landmarks: Any
+    ) -> tuple[float, float, float, float]:
+        yaw = 0.0
+        pitch = 0.0
+        if result.facial_transformation_matrixes:
+            mat = np.asarray(result.facial_transformation_matrixes[0], dtype=np.float64)
+            if mat.shape == (4, 4):
+                r = mat[:3, :3]
+                yaw = float(math.atan2(r[0, 2], r[2, 2]))
+                pitch = float(math.asin(float(np.clip(-r[1, 2], -1.0, 1.0))))
+        nose = landmarks[1]
+        return yaw, pitch, float(nose.x), float(nose.y)
+
+    @staticmethod
+    def _extract_blendshapes(result: Any) -> tuple[float, float, float]:
+        if not result.face_blendshapes:
+            return 0.0, 0.0, 0.0
+        bs = {b.category_name: b.score for b in result.face_blendshapes[0]}
+        look_right = 0.5 * (bs.get("eyeLookOutLeft", 0.0) + bs.get("eyeLookInRight", 0.0))
+        look_left = 0.5 * (bs.get("eyeLookInLeft", 0.0) + bs.get("eyeLookOutRight", 0.0))
+        look_up = 0.5 * (bs.get("eyeLookUpLeft", 0.0) + bs.get("eyeLookUpRight", 0.0))
+        look_down = 0.5 * (bs.get("eyeLookDownLeft", 0.0) + bs.get("eyeLookDownRight", 0.0))
+        blink = 0.5 * (bs.get("eyeBlinkLeft", 0.0) + bs.get("eyeBlinkRight", 0.0))
+        return float(look_right - look_left), float(look_down - look_up), float(blink)
+
+    @staticmethod
+    def _draw_preview(
+        frame: np.ndarray,
+        landmarks: Optional[Any],
+        gaze_x: float,
+        gaze_y: float,
+        blinking: bool,
+        calibrated: bool,
+        fps: float,
+    ) -> bytes:
+        h, w = frame.shape[:2]
+        vis = frame.copy()
+
+        if landmarks is not None:
+            # Draw eye contours
+            for contour in (LEFT_EYE_CONTOUR, RIGHT_EYE_CONTOUR):
+                pts = np.array(
+                    [[int(landmarks[i].x * w), int(landmarks[i].y * h)] for i in contour],
+                    dtype=np.int32,
+                )
+                cv2.polylines(vis, [pts], isClosed=True, color=(94, 234, 212), thickness=1, lineType=cv2.LINE_AA)
+
+            # Draw iris centers
+            for iris_idx in (468, 473):
+                cx = int(landmarks[iris_idx].x * w)
+                cy = int(landmarks[iris_idx].y * h)
+                color = (0, 140, 255) if blinking else (56, 189, 248)
+                cv2.circle(vis, (cx, cy), 4, color, -1, lineType=cv2.LINE_AA)
+                cv2.circle(vis, (cx, cy), 8, color, 1, lineType=cv2.LINE_AA)
+
+            # Mini gaze radar box in bottom-right of preview
+            box_w, box_h = 110, 68
+            bx1, by1 = w - box_w - 10, h - box_h - 10
+            cv2.rectangle(vis, (bx1, by1), (bx1 + box_w, by1 + box_h), (24, 24, 32), -1)
+            cv2.rectangle(vis, (bx1, by1), (bx1 + box_w, by1 + box_h), (100, 116, 139), 1)
+            gx_pt = int(bx1 + np.clip(gaze_x, 0.0, 1.0) * box_w)
+            gy_pt = int(by1 + np.clip(gaze_y, 0.0, 1.0) * box_h)
+            cv2.circle(vis, (gx_pt, gy_pt), 5, (56, 189, 248), -1, lineType=cv2.LINE_AA)
+
+        status_text = (
+            f"FPS: {fps:.0f} | "
+            + ("CALIBRATED" if calibrated else "UNCALIBRATED")
+            + (" | BLINK" if blinking else "")
+        )
+        cv2.rectangle(vis, (0, 0), (w, 28), (15, 23, 42), -1)
+        cv2.putText(
+            vis,
+            status_text,
+            (10, 19),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (226, 232, 240),
+            1,
+            cv2.LINE_AA,
+        )
+
+        # Downscale preview to save bandwidth
+        preview = cv2.resize(vis, (360, 270), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", preview, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+        return buf.tobytes() if ok else b""
+
+    def _run_loop(self) -> None:
+        cap: Optional[cv2.VideoCapture] = None
+        landmarker: Optional[mp_vision.FaceLandmarker] = None
+        try:
+            landmarker = self._create_landmarker()
+            cap = self._open_camera()
+            if cap is None:
+                with self._lock:
+                    self._state.camera_running = False
+                    self._state.camera_error = (
+                        f"無法開啟攝影機 (index={self.camera_index})，請確認鏡頭已連接且未被其他程式佔用。"
+                    )
+                return
+
+            with self._lock:
+                self._state.camera_running = True
+                self._state.camera_error = None
+
+            fps_counter = 0
+            fps_timer = time.perf_counter()
+            current_fps = 0.0
+            last_ts_ms = 0
+
+            while not self._stop_event.is_set():
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    time.sleep(0.02)
+                    continue
+
+                # Mirror frame horizontally so screen left/right matches image left/right
+                frame = cv2.flip(frame, 1)
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
+                now_ms = int(time.perf_counter() * 1000)
+                if now_ms <= last_ts_ms:
+                    now_ms = last_ts_ms + 1
+                last_ts_ms = now_ms
+
+                result = landmarker.detect_for_video(mp_image, now_ms)
+
+                fps_counter += 1
+                now_perf = time.perf_counter()
+                if now_perf - fps_timer >= 0.5:
+                    current_fps = fps_counter / (now_perf - fps_timer)
+                    fps_counter = 0
+                    fps_timer = now_perf
+
+                landmarks = result.face_landmarks[0] if result.face_landmarks else None
+
+                if landmarks is not None and len(landmarks) >= 478:
+                    l_rx, l_ry, l_ear = self._eye_features(
+                        landmarks, 33, 133, 159, 145, LEFT_IRIS_INDICES
+                    )
+                    r_rx, r_ry, r_ear = self._eye_features(
+                        landmarks, 362, 263, 386, 374, RIGHT_IRIS_INDICES
+                    )
+                    avg_x = 0.5 * (l_rx + r_rx)
+                    avg_y = 0.5 * (l_ry + r_ry)
+                    ear = 0.5 * (l_ear + r_ear)
+
+                    blend_x, blend_y, blink_score = self._extract_blendshapes(result)
+                    yaw, pitch, head_x, head_y = self._extract_head_pose(result, landmarks)
+
+                    features = [
+                        avg_x,
+                        avg_y,
+                        l_rx,
+                        r_rx,
+                        l_ry,
+                        r_ry,
+                        blend_x,
+                        blend_y,
+                        yaw,
+                        pitch,
+                        head_x,
+                        head_y,
+                    ]
+
+                    blinking = (ear < 0.16) or (blink_score > 0.52)
+                    raw_x, raw_y = self.calibrator.predict(features)
+
+                    if blinking:
+                        # Freeze gaze position while blinking so cursor doesn't dip
+                        smooth_x, smooth_y = self._last_valid_gaze
+                    else:
+                        smooth_x, smooth_y = self.smoother.update(raw_x, raw_y, now_perf)
+                        smooth_x = float(np.clip(smooth_x, 0.0, 1.0))
+                        smooth_y = float(np.clip(smooth_y, 0.0, 1.0))
+                        self._last_valid_gaze = (smooth_x, smooth_y)
+
+                    jpeg = self._draw_preview(
+                        frame,
+                        landmarks,
+                        smooth_x,
+                        smooth_y,
+                        blinking,
+                        self.calibrator.is_calibrated,
+                        current_fps,
+                    )
+                    with self._lock:
+                        self._state.x = smooth_x
+                        self._state.y = smooth_y
+                        self._state.raw_x = raw_x
+                        self._state.raw_y = raw_y
+                        self._state.face_detected = True
+                        self._state.blinking = blinking
+                        self._state.ear = ear
+                        self._state.fps = current_fps
+                        self._state.calibrated = self.calibrator.is_calibrated
+                        self._state.calibration_rmse = self.calibrator.rmse
+                        self._state.timestamp = time.time()
+                        self._state.features = features
+                        self._latest_jpeg = jpeg
+                else:
+                    jpeg = self._draw_preview(
+                        frame,
+                        None,
+                        self._last_valid_gaze[0],
+                        self._last_valid_gaze[1],
+                        False,
+                        self.calibrator.is_calibrated,
+                        current_fps,
+                    )
+                    with self._lock:
+                        self._state.face_detected = False
+                        self._state.blinking = False
+                        self._state.fps = current_fps
+                        self._state.timestamp = time.time()
+                        self._state.features = None
+                        self._latest_jpeg = jpeg
+
+        except Exception as exc:
+            with self._lock:
+                self._state.camera_running = False
+                self._state.camera_error = f"眼球追蹤初始化錯誤: {exc}"
+        finally:
+            if cap is not None:
+                cap.release()
+            if landmarker is not None:
+                landmarker.close()
+            with self._lock:
+                self._state.camera_running = False
