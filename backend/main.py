@@ -83,6 +83,12 @@ async def get_status() -> dict[str, Any]:
     }
 
 
+@app.get("/api/last-gaze")
+async def get_last_gaze() -> dict[str, Any]:
+    """回傳凝視滿 0.5 秒所記錄的最後凝視座標（螢幕正規化 x, y，範圍 0~1）。"""
+    return tracker.get_last_gaze()
+
+
 @app.post("/api/tracker/start")
 async def start_tracker(req: Optional[CameraStartRequest] = None) -> dict[str, Any]:
     cam_idx = req.camera_index if req is not None else tracker.camera_index

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import math
+import os
+import shutil
 import threading
 import time
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -23,6 +27,11 @@ MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
     "face_landmarker/float16/1/face_landmarker.task"
 )
+
+# 凝視（dwell）判定：同一位置停留滿 0.5 秒才記錄座標
+GAZE_DWELL_MS = 500
+GAZE_DWELL_RADIUS = 0.03  # 正規化螢幕座標容許半徑（抖動容差）
+LAST_GAZE_PATH = Path(__file__).resolve().parent.parent / "last_gaze_position.json"
 
 # MediaPipe 478-landmark indices for eyes & irises
 LEFT_EYE_CONTOUR = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246]
@@ -66,11 +75,24 @@ class GazeState:
         }
 
 
+def _ascii_runtime_model_dir() -> Path:
+    """MediaPipe 在 Windows 上無法開啟含中文的路徑，先複製到純 ASCII 目錄。"""
+    base = Path(os.environ.get("LOCALAPPDATA", "/tmp")) / "gaze-pdf-reader"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
 def ensure_model_file(model_path: Path) -> Path:
     if not model_path.exists() or model_path.stat().st_size < 100_000:
         model_path.parent.mkdir(parents=True, exist_ok=True)
         urllib.request.urlretrieve(MODEL_URL, model_path)
-    return model_path
+    # 複製到 ASCII 路徑供 MediaPipe 載入（原始檔保留供更新比對）
+    runtime_model = _ascii_runtime_model_dir() / model_path.name
+    try:
+        shutil.copyfile(model_path, runtime_model)
+        return runtime_model
+    except OSError:
+        return model_path
 
 
 class GazeTracker:
@@ -96,6 +118,73 @@ class GazeTracker:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._last_valid_gaze: tuple[float, float] = (0.5, 0.5)
+
+        # 凝視滿 0.5 秒後記錄的最後凝視座標（供 API 查詢）
+        self._last_gaze: Optional[dict[str, Any]] = None
+        self._dwell_anchor: Optional[tuple[float, float, float]] = None
+        self._dwell_recorded = False
+        self._load_last_gaze()
+
+    # ------------------------------------------------------------------
+    # 凝視 0.5 秒記錄（螢幕正規化座標 x, y，範圍 0~1）
+    # ------------------------------------------------------------------
+    def _load_last_gaze(self) -> None:
+        if not LAST_GAZE_PATH.exists():
+            return
+        try:
+            data = json.loads(LAST_GAZE_PATH.read_text(encoding="utf-8"))
+            x, y = float(data["x"]), float(data["y"])
+            if 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
+                self._last_gaze = {
+                    "found": True,
+                    "x": round(x, 4),
+                    "y": round(y, 4),
+                    "recorded_at": str(data.get("recorded_at", "")),
+                }
+        except Exception:
+            self._last_gaze = None
+
+    def _persist_last_gaze(self) -> None:
+        try:
+            LAST_GAZE_PATH.write_text(
+                json.dumps(self._last_gaze, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def get_last_gaze(self) -> dict[str, Any]:
+        with self._lock:
+            if self._last_gaze is None:
+                return {"found": False}
+            return dict(self._last_gaze)
+
+    def _reset_dwell(self) -> None:
+        self._dwell_anchor = None
+        self._dwell_recorded = False
+
+    def _update_dwell(self, x: float, y: float, now: float) -> None:
+        anchor = self._dwell_anchor
+        if anchor is None:
+            self._dwell_anchor = (x, y, now)
+            self._dwell_recorded = False
+            return
+        if math.hypot(x - anchor[0], y - anchor[1]) > GAZE_DWELL_RADIUS:
+            # 移到新位置：重新計時
+            self._dwell_anchor = (x, y, now)
+            self._dwell_recorded = False
+            return
+        if self._dwell_recorded or now - anchor[2] < GAZE_DWELL_MS / 1000.0:
+            return
+        # 同一位置已凝視滿 0.5 秒 → 記錄一次
+        self._dwell_recorded = True
+        self._last_gaze = {
+            "found": True,
+            "x": round(x, 4),
+            "y": round(y, 4),
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._persist_last_gaze()
 
     def start(self, camera_index: Optional[int] = None) -> None:
         if camera_index is not None:
@@ -403,11 +492,14 @@ class GazeTracker:
                     if blinking:
                         # Freeze gaze position while blinking so cursor doesn't dip
                         smooth_x, smooth_y = self._last_valid_gaze
+                        self._reset_dwell()
                     else:
                         smooth_x, smooth_y = self.smoother.update(raw_x, raw_y, now_perf)
                         smooth_x = float(np.clip(smooth_x, 0.0, 1.0))
                         smooth_y = float(np.clip(smooth_y, 0.0, 1.0))
                         self._last_valid_gaze = (smooth_x, smooth_y)
+                        # 同一位置凝視滿 0.5 秒才記錄座標
+                        self._update_dwell(smooth_x, smooth_y, now_perf)
 
                     jpeg = self._draw_preview(
                         frame,
@@ -433,6 +525,7 @@ class GazeTracker:
                         self._state.features = features
                         self._latest_jpeg = jpeg
                 else:
+                    self._reset_dwell()
                     jpeg = self._draw_preview(
                         frame,
                         None,

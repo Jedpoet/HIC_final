@@ -122,6 +122,7 @@ const el = {
 
   trailCanvas: document.getElementById("gaze-trail-canvas"),
   gazeCursor: document.getElementById("gaze-cursor"),
+  lastGazeDot: document.getElementById("last-gaze-dot"),
 
   calModal: document.getElementById("calibration-modal"),
   calTitle: document.getElementById("cal-title"),
@@ -616,6 +617,33 @@ function updateStatusUI() {
     el.statusText.textContent = "未偵測到人臉";
   }
 }
+
+// ============================================================
+// Last Gaze Point (透過 /api/last-gaze 取得凝視滿 0.5 秒記錄的座標)
+// ============================================================
+const LAST_GAZE_API = "/api/last-gaze";
+
+async function fetchLastGaze() {
+  try {
+    const resp = await fetch(LAST_GAZE_API, { cache: "no-store" });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (!data.found || data.x == null || data.y == null) {
+      el.lastGazeDot.classList.add("hidden");
+      return;
+    }
+    const x = Math.min(1, Math.max(0, Number(data.x)));
+    const y = Math.min(1, Math.max(0, Number(data.y)));
+    el.lastGazeDot.style.transform = `translate3d(${x * window.innerWidth}px, ${y * window.innerHeight}px, 0)`;
+    el.lastGazeDot.title = `上次凝視：行 ${(y * 100).toFixed(1)}% · 水平 ${(x * 100).toFixed(1)}%${data.recorded_at ? "｜" + data.recorded_at : ""}`;
+    el.lastGazeDot.classList.remove("hidden");
+  } catch {
+    // API 尚未準備好時不影響即時追蹤
+  }
+}
+
+fetchLastGaze();
+setInterval(fetchLastGaze, 2000);
 
 // ============================================================
 // WebSocket Connection
