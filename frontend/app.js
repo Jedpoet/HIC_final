@@ -104,6 +104,8 @@ const el = {
   valCutoff: document.getElementById("val-cutoff"),
   sliderBeta: document.getElementById("slider-beta"),
   valBeta: document.getElementById("val-beta"),
+  sliderDwell: document.getElementById("slider-dwell"),
+  valDwell: document.getElementById("val-dwell"),
   chkTrail: document.getElementById("chk-trail"),
   chkMouseSim: document.getElementById("chk-mouse-sim"),
   cameraIndexInput: document.getElementById("camera-index-input"),
@@ -912,6 +914,32 @@ async function sendSmoothing() {
 }
 el.sliderCutoff.addEventListener("input", sendSmoothing);
 el.sliderBeta.addEventListener("input", sendSmoothing);
+
+// 凝視記錄時間（秒），透過 API 設定後端 tracker
+async function sendDwell() {
+  const dwell_ms = parseInt(el.sliderDwell.value, 10);
+  el.valDwell.textContent = `${(dwell_ms / 1000).toFixed(1)} 秒`;
+  await fetch("/api/tracker/dwell", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ dwell_ms }),
+  });
+}
+el.sliderDwell.addEventListener("input", sendDwell);
+
+// 啟動時讀回後端目前的設定（預設 500ms）
+(async () => {
+  try {
+    const resp = await fetch("/api/tracker/dwell", { cache: "no-store" });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const ms = Math.min(5000, Math.max(100, Number(data.dwell_ms)));
+    el.sliderDwell.value = String(ms);
+    el.valDwell.textContent = `${(ms / 1000).toFixed(1)} 秒`;
+  } catch {
+    // 後端尚未提供此 API 時維持預設值
+  }
+})();
 
 el.chkTrail.addEventListener("change", () => {
   state.showTrail = el.chkTrail.checked;

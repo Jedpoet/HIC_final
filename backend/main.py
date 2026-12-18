@@ -64,6 +64,10 @@ class SmoothingRequest(BaseModel):
     beta: float = Field(..., ge=0.0, le=1.0)
 
 
+class DwellRequest(BaseModel):
+    dwell_ms: int = Field(..., ge=100, le=5000)
+
+
 class CameraStartRequest(BaseModel):
     camera_index: int = Field(0, ge=0, le=10)
 
@@ -85,8 +89,21 @@ async def get_status() -> dict[str, Any]:
 
 @app.get("/api/last-gaze")
 async def get_last_gaze() -> dict[str, Any]:
-    """回傳凝視滿 0.5 秒所記錄的最後凝視座標（螢幕正規化 x, y，範圍 0~1）。"""
+    """回傳凝視滿設定時間所記錄的最後凝視座標（螢幕正規化 x, y，範圍 0~1）。"""
     return tracker.get_last_gaze()
+
+
+@app.get("/api/tracker/dwell")
+async def get_dwell() -> dict[str, Any]:
+    """取得目前凝視記錄所需的停留時間（毫秒）。"""
+    return {"dwell_ms": tracker.get_gaze_dwell()}
+
+
+@app.post("/api/tracker/dwell")
+async def update_dwell(req: DwellRequest) -> dict[str, Any]:
+    """設定凝視多久才記錄座標（100~5000 毫秒）。"""
+    value = tracker.set_gaze_dwell(req.dwell_ms)
+    return {"ok": True, "dwell_ms": value}
 
 
 @app.post("/api/tracker/start")

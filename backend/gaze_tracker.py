@@ -123,6 +123,7 @@ class GazeTracker:
         self._last_gaze: Optional[dict[str, Any]] = None
         self._dwell_anchor: Optional[tuple[float, float, float]] = None
         self._dwell_recorded = False
+        self.gaze_dwell_ms = GAZE_DWELL_MS  # 可由設定頁調整
         self._load_last_gaze()
 
     # ------------------------------------------------------------------
@@ -159,6 +160,18 @@ class GazeTracker:
                 return {"found": False}
             return dict(self._last_gaze)
 
+    def get_gaze_dwell(self) -> int:
+        with self._lock:
+            return self.gaze_dwell_ms
+
+    def set_gaze_dwell(self, dwell_ms: int) -> int:
+        """設定凝視多久才記錄（毫秒），並立即重新計時。"""
+        value = int(max(100, min(5000, dwell_ms)))
+        with self._lock:
+            self.gaze_dwell_ms = value
+            self._reset_dwell()
+        return value
+
     def _reset_dwell(self) -> None:
         self._dwell_anchor = None
         self._dwell_recorded = False
@@ -174,9 +187,9 @@ class GazeTracker:
             self._dwell_anchor = (x, y, now)
             self._dwell_recorded = False
             return
-        if self._dwell_recorded or now - anchor[2] < GAZE_DWELL_MS / 1000.0:
+        if self._dwell_recorded or now - anchor[2] < self.gaze_dwell_ms / 1000.0:
             return
-        # 同一位置已凝視滿 0.5 秒 → 記錄一次
+        # 同一位置已凝視滿設定時間 → 記錄一次
         self._dwell_recorded = True
         self._last_gaze = {
             "found": True,
