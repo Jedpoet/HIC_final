@@ -21,6 +21,7 @@ const state = {
   autoScroll: false,
   showCamera: true,
   showTrail: true,
+  showResumeHint: true,
   mouseSimMode: false,
 
   // Live gaze
@@ -42,11 +43,32 @@ const state = {
   activeSpans: [],
   lastLogTime: 0,
 
+  // Leave/return resume-reading hint (15 rows x 3 cols per page)
+  lastStableCell: null, // { pageNum, row, col }
+  cellCandidate: null, // { pageNum, row, col, since }
+  awayState: {
+    leaveStartedAt: null,
+    confirmedAway: false,
+    returnStartedAt: null,
+    windowBlurred: false,
+    mouseOutside: false,
+  },
+  activeResumeHintEl: null,
+  resumeHintFadeTimer: null,
+  resumeHintRemoveTimer: null,
+
   // Calibration
   calActive: false,
   calSampling: false,
   calIndex: 0,
 };
+
+const RESUME_GRID_ROWS = 15;
+const RESUME_GRID_COLS = 3;
+const LEAVE_THRESHOLD_MS = 500;
+const RETURN_STABLE_MS = 160;
+const STABLE_CELL_MS = 280;
+const RESUME_HINT_DURATION_MS = 3500;
 
 const CALIBRATION_POINTS = [
   { x: 0.1, y: 0.12 },
@@ -107,6 +129,7 @@ const el = {
   sliderDwell: document.getElementById("slider-dwell"),
   valDwell: document.getElementById("val-dwell"),
   chkTrail: document.getElementById("chk-trail"),
+  chkResumeHint: document.getElementById("chk-resume-hint"),
   chkMouseSim: document.getElementById("chk-mouse-sim"),
   cameraIndexInput: document.getElementById("camera-index-input"),
   btnRestartCam: document.getElementById("btn-restart-cam"),
@@ -173,6 +196,12 @@ async function loadPdfFromData(data, name = "document.pdf") {
     state.currentPage = 1;
     state.heatmapPoints.clear();
     state.gazeLog = [];
+    state.lastStableCell = null;
+    state.cellCandidate = null;
+    state.awayState.leaveStartedAt = null;
+    state.awayState.confirmedAway = false;
+    state.awayState.returnStartedAt = null;
+    clearResumeHint();
 
     el.emptyState.classList.add("hidden");
     el.pageCount.textContent = String(state.numPages);
@@ -378,9 +407,120 @@ function clearHeatmap() {
 }
 
 // ============================================================
+// Leave/Return Resume-Reading Grid Hint (15 x 3 per PDF page)
+// ============================================================
+function clearResumeHint() {
+  clearTimeout(state.resumeHintFadeTimer);
+  clearTimeout(state.resumeHintRemoveTimer);
+  if (state.activeResumeHintEl) {
+    state.activeResumeHintEl.remove();
+    state.activeResumeHintEl = null;
+  }
+}
+
+function showResumeHint(cell) {
+  if (!state.showResumeHint || !cell) return;
+  const pageEntry = state.pages.find((p) => p.pageNum === cell.pageNum);
+  if (!pageEntry) return;
+
+  clearResumeHint();
+
+  const box = document.createElement("div");
+  box.className = "resume-hint-box";
+  box.style.left = `${(cell.col / RESUME_GRID_COLS) * 100}%`;
+  box.style.width = `${(1 / RESUME_GRID_COLS) * 100}%`;
+  box.style.top = `${(cell.row / RESUME_GRID_ROWS) * 100}%`;
+  box.style.height = `${(1 / RESUME_GRID_ROWS) * 100}%`;
+
+  const label = document.createElement("span");
+  label.className = "resume-hint-label";
+  label.textContent = "上次讀到這裡";
+  box.appendChild(label);
+
+  pageEntry.wrapper.appendChild(box);
+  state.activeResumeHintEl = box;
+
+  state.resumeHintFadeTimer = setTimeout(() => {
+    box.classList.add("fading-out");
+    state.resumeHintRemoveTimer = setTimeout(() => {
+      if (state.activeResumeHintEl === box) {
+        box.remove();
+        state.activeResumeHintEl = null;
+      }
+    }, 900);
+  }, RESUME_HINT_DURATION_MS);
+}
+
+function updateStableGazeCell(pageNum, pageNx, pageNy, now) {
+  const row = Math.min(RESUME_GRID_ROWS - 1, Math.max(0, Math.floor(pageNy * RESUME_GRID_ROWS)));
+  const col = Math.min(RESUME_GRID_COLS - 1, Math.max(0, Math.floor(pageNx * RESUME_GRID_COLS)));
+
+  const cand = state.cellCandidate;
+  if (!cand || cand.pageNum !== pageNum || cand.row !== row || cand.col !== col) {
+    state.cellCandidate = { pageNum, row, col, since: now };
+    return;
+  }
+  if (now - cand.since >= STABLE_CELL_MS) {
+    state.lastStableCell = { pageNum, row, col };
+  }
+}
+
+function checkLeaveAndReturn({ faceDetected, blinking, unclippedX, unclippedY }, now) {
+  if (!state.showResumeHint || state.calActive || !state.pages.length) {
+    state.awayState.leaveStartedAt = null;
+    state.awayState.confirmedAway = false;
+    state.awayState.returnStartedAt = null;
+    return;
+  }
+
+  const away = state.awayState;
+  const inBounds =
+    unclippedX >= -0.05 &&
+    unclippedX <= 1.05 &&
+    unclippedY >= -0.05 &&
+    unclippedY <= 1.05;
+
+  const isCurrentlyAway =
+    away.windowBlurred ||
+    away.mouseOutside ||
+    !faceDetected ||
+    !inBounds;
+
+  if (isCurrentlyAway) {
+    // Normal blink shouldn't trigger "away"
+    if (blinking && faceDetected && !away.windowBlurred && !away.mouseOutside) {
+      return;
+    }
+    away.returnStartedAt = null;
+    if (away.leaveStartedAt === null) {
+      away.leaveStartedAt = now;
+    } else if (!away.confirmedAway && now - away.leaveStartedAt >= LEAVE_THRESHOLD_MS) {
+      away.confirmedAway = true;
+    }
+  } else {
+    away.leaveStartedAt = null;
+    if (away.confirmedAway) {
+      if (away.returnStartedAt === null) {
+        away.returnStartedAt = now;
+      } else if (now - away.returnStartedAt >= RETURN_STABLE_MS) {
+        away.confirmedAway = false;
+        away.returnStartedAt = null;
+        if (state.lastStableCell) {
+          showResumeHint(state.lastStableCell);
+        }
+      }
+    }
+  }
+}
+
+// ============================================================
 // Gaze Processing & Interaction
 // ============================================================
-function handleGazeUpdate(nx, ny, { faceDetected, blinking, calibrated, rmse, fps, cameraError }) {
+function handleGazeUpdate(
+  nx,
+  ny,
+  { faceDetected, blinking, calibrated, rmse, fps, cameraError, unclippedX = nx, unclippedY = ny }
+) {
   state.gazeX = nx;
   state.gazeY = ny;
   state.faceDetected = faceDetected;
@@ -391,6 +531,8 @@ function handleGazeUpdate(nx, ny, { faceDetected, blinking, calibrated, rmse, fp
   state.cameraError = cameraError;
 
   updateStatusUI();
+  const nowMs = performance.now();
+  checkLeaveAndReturn({ faceDetected, blinking, unclippedX, unclippedY }, nowMs);
 
   const screenX = nx * window.innerWidth;
   const screenY = ny * window.innerHeight;
@@ -433,7 +575,6 @@ function handleGazeUpdate(nx, ny, { faceDetected, blinking, calibrated, rmse, fp
   }
 
   // Hit-test PDF pages
-  const nowMs = performance.now();
   let hitPage = null;
   let pageNx = 0;
   let pageNy = 0;
@@ -456,6 +597,11 @@ function handleGazeUpdate(nx, ny, { faceDetected, blinking, calibrated, rmse, fp
   if (!hitPage) {
     clearActiveSpans();
     return;
+  }
+
+  // Record stable gaze grid cell for leave/return resume hint
+  if (!state.awayState.confirmedAway) {
+    updateStableGazeCell(hitPage.pageNum, pageNx, pageNy, nowMs);
   }
 
   // Hit-test text layer spans near gaze point
@@ -671,6 +817,8 @@ function connectWebSocket() {
         rmse: data.calibration_rmse,
         fps: data.fps,
         cameraError: data.camera_error,
+        unclippedX: data.unclipped_x ?? data.x,
+        unclippedY: data.unclipped_y ?? data.y,
       });
     } catch {
       // ignore malformed frame
@@ -692,9 +840,12 @@ connectWebSocket();
 // Mouse simulation fallback
 window.addEventListener("mousemove", (e) => {
   if (!state.mouseSimMode) return;
+  state.awayState.mouseOutside = false;
+  const nx = e.clientX / window.innerWidth;
+  const ny = e.clientY / window.innerHeight;
   handleGazeUpdate(
-    e.clientX / window.innerWidth,
-    e.clientY / window.innerHeight,
+    nx,
+    ny,
     {
       faceDetected: true,
       blinking: false,
@@ -702,9 +853,50 @@ window.addEventListener("mousemove", (e) => {
       rmse: 0,
       fps: 60,
       cameraError: null,
+      unclippedX: nx,
+      unclippedY: ny,
     }
   );
 });
+
+document.addEventListener("mouseleave", () => {
+  if (!state.mouseSimMode) return;
+  state.awayState.mouseOutside = true;
+  checkLeaveAndReturn(
+    { faceDetected: true, blinking: false, unclippedX: -1, unclippedY: -1 },
+    performance.now()
+  );
+});
+
+window.addEventListener("blur", () => {
+  state.awayState.windowBlurred = true;
+  checkLeaveAndReturn(
+    { faceDetected: state.faceDetected, blinking: false, unclippedX: state.gazeX, unclippedY: state.gazeY },
+    performance.now()
+  );
+});
+
+window.addEventListener("focus", () => {
+  state.awayState.windowBlurred = false;
+});
+
+document.addEventListener("visibilitychange", () => {
+  state.awayState.windowBlurred = document.hidden;
+});
+
+setInterval(() => {
+  if (state.awayState.windowBlurred || (state.mouseSimMode && state.awayState.mouseOutside)) {
+    checkLeaveAndReturn(
+      {
+        faceDetected: state.mouseSimMode ? true : state.faceDetected,
+        blinking: false,
+        unclippedX: state.awayState.mouseOutside ? -1 : state.gazeX,
+        unclippedY: state.awayState.mouseOutside ? -1 : state.gazeY,
+      },
+      performance.now()
+    );
+  }
+}, 150);
 
 // ============================================================
 // 9-Point Calibration Flow
@@ -943,6 +1135,13 @@ el.sliderDwell.addEventListener("input", sendDwell);
 
 el.chkTrail.addEventListener("change", () => {
   state.showTrail = el.chkTrail.checked;
+});
+
+el.chkResumeHint.addEventListener("change", () => {
+  state.showResumeHint = el.chkResumeHint.checked;
+  if (!state.showResumeHint) {
+    clearResumeHint();
+  }
 });
 
 el.chkMouseSim.addEventListener("change", () => {

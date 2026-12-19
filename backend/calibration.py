@@ -114,7 +114,7 @@ class GazeCalibrator:
             "rmse": self.rmse,
         }
 
-    def predict(self, features: list[float]) -> tuple[float, float]:
+    def predict(self, features: list[float], clip: bool = True) -> tuple[float, float]:
         if (
             not self.is_calibrated
             or self._mean is None
@@ -122,17 +122,21 @@ class GazeCalibrator:
             or self._weights_x is None
             or self._weights_y is None
         ):
-            return self.heuristic_predict(features)
+            return self.heuristic_predict(features, clip=clip)
 
         x_raw = np.asarray(features, dtype=np.float64).reshape(1, -1)
         x_norm = (x_raw - self._mean) / self._std
         phi = self._expand_features(x_norm)
         px = float((phi @ self._weights_x)[0])
         py = float((phi @ self._weights_y)[0])
-        return float(np.clip(px, 0.0, 1.0)), float(np.clip(py, 0.0, 1.0))
+        if not (math.isfinite(px) and math.isfinite(py)):
+            return 0.5, 0.5
+        if clip:
+            return float(np.clip(px, 0.0, 1.0)), float(np.clip(py, 0.0, 1.0))
+        return px, py
 
     @staticmethod
-    def heuristic_predict(features: list[float]) -> tuple[float, float]:
+    def heuristic_predict(features: list[float], clip: bool = True) -> tuple[float, float]:
         """Uncalibrated fallback mapping from iris ratio + blendshapes + head pose."""
         avg_iris_x = features[0]  # ~0.35..0.65 (0.5 center)
         avg_iris_y = features[1]  # ~0.35..0.65 (0.5 center)
@@ -147,7 +151,9 @@ class GazeCalibrator:
 
         if not (math.isfinite(gx) and math.isfinite(gy)):
             return 0.5, 0.5
-        return float(np.clip(gx, 0.0, 1.0)), float(np.clip(gy, 0.0, 1.0))
+        if clip:
+            return float(np.clip(gx, 0.0, 1.0)), float(np.clip(gy, 0.0, 1.0))
+        return float(gx), float(gy)
 
     def reset(self) -> None:
         self.clear_samples()

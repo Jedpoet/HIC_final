@@ -818,3 +818,47 @@ html, body {
 .hidden {
   display: none !important;
 }
+
+/* Resume Reading Grid Hint (15 rows x 3 cols horizontal rectangle) */
+.resume-hint-box {
+  position: absolute;
+  pointer-events: none;
+  z-index: 6;
+  border-radius: 8px;
+  background: rgba(56, 189, 248, 0.24);
+  border: 2px solid rgba(56, 189, 248, 0.88);
+  box-shadow: 0 0 22px rgba(56, 189, 248, 0.45), inset 0 0 12px rgba(56, 189, 248, 0.2);
+  opacity: 1;
+  transition: opacity 0.85s ease;
+  animation: resumeHintIn 0.32s ease-out;
+}
+
+.resume-hint-box.fading-out {
+  opacity: 0;
+}
+
+.resume-hint-label {
+  position: absolute;
+  top: -22px;
+  left: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(56, 189, 248, 0.75);
+  color: #7dd3fc;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+@keyframes resumeHintIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}

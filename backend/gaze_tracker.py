@@ -46,6 +46,8 @@ class GazeState:
     y: float = 0.5
     raw_x: float = 0.5
     raw_y: float = 0.5
+    unclipped_x: float = 0.5
+    unclipped_y: float = 0.5
     face_detected: bool = False
     blinking: bool = False
     calibrated: bool = False
@@ -63,6 +65,8 @@ class GazeState:
             "y": round(self.y, 4),
             "raw_x": round(self.raw_x, 4),
             "raw_y": round(self.raw_y, 4),
+            "unclipped_x": round(self.unclipped_x, 4),
+            "unclipped_y": round(self.unclipped_y, 4),
             "face_detected": self.face_detected,
             "blinking": self.blinking,
             "calibrated": self.calibrated,
@@ -227,6 +231,8 @@ class GazeTracker:
                 y=self._state.y,
                 raw_x=self._state.raw_x,
                 raw_y=self._state.raw_y,
+                unclipped_x=self._state.unclipped_x,
+                unclipped_y=self._state.unclipped_y,
                 face_detected=self._state.face_detected,
                 blinking=self._state.blinking,
                 calibrated=self.calibrator.is_calibrated,
@@ -296,8 +302,8 @@ class GazeTracker:
         if not cap.isOpened():
             cap.release()
             return None
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         cap.set(cv2.CAP_PROP_FPS, 30)
         return cap
 
@@ -500,7 +506,9 @@ class GazeTracker:
                     ]
 
                     blinking = (ear < 0.16) or (blink_score > 0.52)
-                    raw_x, raw_y = self.calibrator.predict(features)
+                    unclipped_x, unclipped_y = self.calibrator.predict(features, clip=False)
+                    raw_x = float(np.clip(unclipped_x, 0.0, 1.0))
+                    raw_y = float(np.clip(unclipped_y, 0.0, 1.0))
 
                     if blinking:
                         # Freeze gaze position while blinking so cursor doesn't dip
@@ -528,6 +536,8 @@ class GazeTracker:
                         self._state.y = smooth_y
                         self._state.raw_x = raw_x
                         self._state.raw_y = raw_y
+                        self._state.unclipped_x = unclipped_x
+                        self._state.unclipped_y = unclipped_y
                         self._state.face_detected = True
                         self._state.blinking = blinking
                         self._state.ear = ear
