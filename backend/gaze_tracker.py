@@ -395,35 +395,39 @@ class GazeTracker:
                 cv2.circle(vis, (cx, cy), 4, color, -1, lineType=cv2.LINE_AA)
                 cv2.circle(vis, (cx, cy), 8, color, 1, lineType=cv2.LINE_AA)
 
+        # Downscale preview while preserving the camera's native aspect ratio
+        preview_w = 360
+        preview_h = max(1, round(preview_w * h / max(w, 1)))
+        preview = cv2.resize(vis, (preview_w, preview_h), interpolation=cv2.INTER_AREA)
+
+        if landmarks is not None:
             # Mini gaze radar box in bottom-right of preview
-            box_w, box_h = 110, 68
-            bx1, by1 = w - box_w - 10, h - box_h - 10
-            cv2.rectangle(vis, (bx1, by1), (bx1 + box_w, by1 + box_h), (24, 24, 32), -1)
-            cv2.rectangle(vis, (bx1, by1), (bx1 + box_w, by1 + box_h), (100, 116, 139), 1)
+            box_w, box_h = 84, 52
+            bx1, by1 = preview_w - box_w - 8, preview_h - box_h - 8
+            cv2.rectangle(preview, (bx1, by1), (bx1 + box_w, by1 + box_h), (24, 24, 32), -1)
+            cv2.rectangle(preview, (bx1, by1), (bx1 + box_w, by1 + box_h), (100, 116, 139), 1)
             gx_pt = int(bx1 + np.clip(gaze_x, 0.0, 1.0) * box_w)
             gy_pt = int(by1 + np.clip(gaze_y, 0.0, 1.0) * box_h)
-            cv2.circle(vis, (gx_pt, gy_pt), 5, (56, 189, 248), -1, lineType=cv2.LINE_AA)
+            cv2.circle(preview, (gx_pt, gy_pt), 4, (56, 189, 248), -1, lineType=cv2.LINE_AA)
 
         status_text = (
-            f"FPS: {fps:.0f} | "
+            f"FPS: {fps:.0f} | {w}x{h} | "
             + ("CALIBRATED" if calibrated else "UNCALIBRATED")
             + (" | BLINK" if blinking else "")
         )
-        cv2.rectangle(vis, (0, 0), (w, 28), (15, 23, 42), -1)
+        cv2.rectangle(preview, (0, 0), (preview_w, 22), (15, 23, 42), -1)
         cv2.putText(
-            vis,
+            preview,
             status_text,
-            (10, 19),
+            (8, 15),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.48,
+            0.42,
             (226, 232, 240),
             1,
             cv2.LINE_AA,
         )
 
-        # Downscale preview to save bandwidth
-        preview = cv2.resize(vis, (360, 270), interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".jpg", preview, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+        ok, buf = cv2.imencode(".jpg", preview, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
         return buf.tobytes() if ok else b""
 
     def _run_loop(self) -> None:
